@@ -13,11 +13,14 @@ STREAM="screen"
 
 make screencapture v4l2sink >/dev/null
 
+# Create the device first (asks for sudo if missing), before anything else runs in this terminal
+./v4l2sink --create-device -d "/dev/video${NR}" -l "SHMVB Screen" || exit 1
+
 ARGS=(-s "$STREAM" -r "$FPS")
 [ -n "$GEOMETRY" ] && ARGS+=(-g "$GEOMETRY")
 ./screencapture "${ARGS[@]}" &
 CAPTURE_PID=$!
 trap 'kill $CAPTURE_PID 2>/dev/null; wait $CAPTURE_PID 2>/dev/null' EXIT INT TERM
 
-# v4l2sink waits for the stream, and creates the device (via sudo) if it is missing
+# v4l2sink waits for the stream
 ./v4l2sink -s "$STREAM" -d "/dev/video${NR}" -r "$FPS" -l "SHMVB Screen"

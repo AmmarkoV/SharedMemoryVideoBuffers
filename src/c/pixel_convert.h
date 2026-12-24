@@ -30,6 +30,24 @@ size_t pixelOutputSize(enum PixelOutputFormat fmt, unsigned int width, unsigned 
 unsigned int pixelOutputBytesPerLine(enum PixelOutputFormat fmt, unsigned int width);
 
 /**
+ * @brief Bytes the buffer given to convertPixels() and setPixelOutputStride() needs, when the device
+ * wants bytesPerLine and imageSize. Drivers don't round odd sizes like the converters do, so either can be larger.
+ * @param bytesPerLine Line length the device wants, 0 = pixelOutputBytesPerLine().
+ * @param imageSize Image size the device wants.
+ */
+size_t pixelStagingSize(enum PixelOutputFormat fmt, unsigned int width, unsigned int height,
+                        unsigned int bytesPerLine, size_t imageSize);
+
+/**
+ * @brief Moves the lines of a converted image, in place, to the line length the device wants.
+ * Longer lines are zero padded, shorter ones cut. Does nothing for YU12.
+ * @param image Output of convertPixels(), in a buffer of pixelStagingSize() bytes.
+ * @param bytesPerLine Line length the device wants, 0 = pixelOutputBytesPerLine().
+ */
+void setPixelOutputStride(unsigned char *image, enum PixelOutputFormat fmt, unsigned int width, unsigned int height,
+                          unsigned int bytesPerLine);
+
+/**
  * @brief Converts one image.
  * @param dst pixelOutputSize(fmt,width,height) bytes.
  * @param src width*height*channels bytes.

@@ -99,6 +99,35 @@ static int processIsDead(pid_t pid)
     return (pid > 0) && (kill(pid,0) == -1) && (errno == ESRCH);
 }
 
+/**
+ * @brief Checks whether vf's slot still holds a given incarnation of a stream.
+ *
+ * The acquire fence comes first, so a 1 means that everything read from the slot before this
+ * call belongs to that incarnation: registration unpopulates a slot and changes its generation
+ * before touching anything else (see registerStream()).
+ * @param vf Shared stream slot.
+ * @param generation VideoFrame::generation to check for.
+ * @return 1 if the slot is populated and has that generation, 0 otherwise.
+ */
+static int slotHoldsGeneration(const struct VideoFrame *vf, uint64_t generation)
+{
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    return __atomic_load_n(&vf->is_populated, __ATOMIC_ACQUIRE) &&
+           (__atomic_load_n(&vf->generation, __ATOMIC_ACQUIRE) == generation);
+}
+
+/**
+ * @brief Marks a slot as holding no stream, before any of its other fields is changed.
+ *
+ * Caller holds the registry lock.
+ * @param frame Shared stream slot.
+ */
+static void unpopulateSlot(struct VideoFrame *frame)
+{
+    __atomic_store_n(&frame->is_populated, 0, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE); // visible before every store that follows
+}
+
 // ---------------------------------------------------------------------------
 // Process-local mappings of stream pixels. Shared memory is mapped at a
 // different address in every process, so where *this* process mapped a stream
@@ -121,6 +150,9 @@ struct localStreamMapping
     size_t size;                  ///< Length of the mapping in bytes (bufferCount * frameSize)
     size_t frameSize;             ///< Bytes per slot, copied from VideoFrame::frame_size when mapped
     unsigned int bufferCount;     ///< Number of slots, copied from VideoFrame::bufferCount when mapped
+    unsigned int width;           ///< Copied from VideoFrame::width when mapped
+    unsigned int height;          ///< Copied from VideoFrame::height when mapped
+    unsigned int channels;        ///< Copied from VideoFrame::channels when mapped; width*height*channels never exceeds frameSize
     int activeUses;               ///< Reads/writes in progress in this process that use `base`
     int retired;                  ///< Superseded or released: unmap once activeUses reaches 0
     int inUse;                    ///< 1 if this table entry holds a mapping, 0 if it is free
@@ -165,30 +197,34 @@ static struct localStreamMapping * currentMappingLocked(const struct VideoFrame 
     {
         if (localMappings[i].inUse && !localMappings[i].retired && localMappings[i].vf==vf) { current = &localMappings[i]; break; }
     }
-    if ((current != NULL) && vf->is_populated && (current->generation == vf->generation)) { return current; }
+    if ((current != NULL) && slotHoldsGeneration(vf, current->generation)) { return current; }
     if (current != NULL) { retireMappingLocked(current); } // the stream was destroyed or re-created
 
     // Snapshot the stream's layout. Registration marks a slot unpopulated, then
     // changes its generation, then its other fields, then marks it populated -
     // so a slot that is populated and keeps its generation while we copy is stable.
+    // The atomics keep the compiler and the CPU from merging or reordering the two checks.
     char backingName[MAX_SHM_NAME+1];
     uint64_t generation;
     size_t frameSize;
-    unsigned int bufferCount;
+    unsigned int bufferCount, width, height, channels;
     for (int attempts=0; ; attempts++)
     {
-        generation = vf->generation;
-        int populated = vf->is_populated;
+        generation = __atomic_load_n(&vf->generation, __ATOMIC_ACQUIRE);
+        if (!__atomic_load_n(&vf->is_populated, __ATOMIC_ACQUIRE)) { return NULL; }
         memcpy(backingName, vf->backingName, sizeof(backingName));
         backingName[MAX_SHM_NAME] = 0;
         frameSize   = vf->frame_size;
         bufferCount = vf->bufferCount;
-        if (!populated) { return NULL; }
-        if (vf->generation == generation) { break; }
+        width       = vf->width;
+        height      = vf->height;
+        channels    = vf->channels;
+        if (slotHoldsGeneration(vf, generation)) { break; }
         if (attempts >= ATTEMPTS_TO_LOCK_A_BUFFER) { return NULL; }
     }
     // Shared memory can hold anything: never trust a layout that would overflow or map nothing
     if ((bufferCount == 0) || (bufferCount > MAX_LOCAL_BUFFERS) || (frameSize == 0) || (frameSize > SIZE_MAX / bufferCount)) { return NULL; }
+    if ((width == 0) || (height == 0) || (channels == 0) || ((size_t) width > frameSize / height / channels)) { return NULL; }
     size_t size = frameSize * bufferCount;
 
     struct localStreamMapping *freeEntry = NULL;
@@ -223,6 +259,9 @@ static struct localStreamMapping * currentMappingLocked(const struct VideoFrame 
     freeEntry->size        = size;
     freeEntry->frameSize   = frameSize;
     freeEntry->bufferCount = bufferCount;
+    freeEntry->width       = width;
+    freeEntry->height      = height;
+    freeEntry->channels    = channels;
     freeEntry->activeUses  = 0;
     freeEntry->retired     = 0;
     freeEntry->inUse       = 1;
@@ -318,6 +357,7 @@ struct tlsReadEntry
     int registered;            ///< readerEntry/registration hold a registration (multi-buffered streams only)
     unsigned int readerEntry;  ///< Which vf->readers[] entry holds this read's registration
     uint64_t registration;     ///< Value stored in that entry, so stop only ever releases its own
+    uint64_t timestamp;        ///< Timestamp of the frame being read, when the read started
     int inUse;                 ///< 1 if this table entry holds a read, 0 if it is free
 };
 
@@ -412,7 +452,23 @@ static struct tlsWriteEntry * tlsWriteFindFree()
  */
 static int writeTargetsCurrentStream(const struct VideoFrame *vf, const struct tlsWriteEntry *writeRecord)
 {
-    return vf->is_populated && (vf->generation == writeRecord->mapping->generation);
+    return slotHoldsGeneration(vf, writeRecord->mapping->generation);
+}
+
+/**
+ * @brief Finds the mapping that this thread's read or write in progress on vf uses.
+ *
+ * It describes the pixels getVideoFrameDataPointer() returns, while the shared VideoFrame may
+ * already describe a re-created stream of another size.
+ * @param vf Frame.
+ * @return The mapping (valid until the matching stop), or NULL outside a read or write.
+ */
+static const struct localStreamMapping * mappingInProgress(const struct VideoFrame *vf)
+{
+    const struct tlsWriteEntry *writeRecord = tlsWriteFind(vf);
+    if (writeRecord != NULL) { return writeRecord->mapping; }
+    const struct tlsReadEntry *readRecord = tlsReadFind(vf);
+    return (readRecord != NULL) ? readRecord->mapping : NULL;
 }
 
 // ---------------------------------------------------------------------------
@@ -542,7 +598,8 @@ int writePNM(const char * filename,int width,int height,int channels, unsigned c
 int writeVideoFrameToImage(const char * filename,struct VideoFrame * pic, unsigned char * data)
 {
    if (pic==0)      { return 0; }
-   return writePNM(filename,pic->width,pic->height,pic->channels,data);
+   // Through the getters: during a read they describe the pixels being read, even if the stream was re-created since
+   return writePNM(filename,(int) getVideoFrameWidth(pic),(int) getVideoFrameHeight(pic),(int) getVideoFrameChannels(pic),data);
 }
 
 struct VideoFrameLocalMapping * allocateLocalMapping()
@@ -814,6 +871,31 @@ static struct SharedMemoryContext * mapCompatibleContext(int shm_fd)
     return NULL;
 }
 
+/**
+ * @brief Sizes a new shm object and reserves its memory.
+ *
+ * ftruncate() alone succeeds whatever the size: tmpfs only finds out that /dev/shm is full when a
+ * page is first written, and kills the writing process with SIGBUS. Reserving the pages up front
+ * turns that into an error here.
+ * @param shm_fd Open descriptor of the new object.
+ * @param size Size in bytes.
+ * @return 0 on success, otherwise an errno value (ENOSPC: /dev/shm is too small).
+ */
+static int allocateSharedMemory(int shm_fd, size_t size)
+{
+    if ((off_t) size < 0) { return EFBIG; }
+    if (ftruncate(shm_fd, (off_t) size) == -1) { return errno; }
+    // Signals wait: one arriving midway would undo the whole reservation, so a program with a
+    // periodic timer might never get through a large one
+    sigset_t allSignals, previousSignals;
+    sigfillset(&allSignals);
+    pthread_sigmask(SIG_BLOCK, &allSignals, &previousSignals);
+    int error = posix_fallocate(shm_fd, 0, (off_t) size);
+    pthread_sigmask(SIG_SETMASK, &previousSignals, NULL);
+    // Not supported here: carry on without the reservation
+    return ((error == EOPNOTSUPP) || (error == EINVAL)) ? 0 : error;
+}
+
 // Create and open shared memory context descriptor
 int createSharedMemoryContextDescriptor(const char *path)
 {
@@ -857,11 +939,12 @@ int createSharedMemoryContextDescriptor(const char *path)
         return -1;
     }
 
-    if (ftruncate(shm_fd, total_size) == -1)
+    int error = allocateSharedMemory(shm_fd, total_size);
+    if (error != 0)
     {
-        fprintf(stderr,RED "ftruncate\n" NORMAL);
-        //perror("ftruncate");
+        fprintf(stderr,RED "Can't allocate shared memory context %s: %s\n" NORMAL,path,strerror(error));
         close(shm_fd);
+        shm_unlink(path); // created above, and never initialized
         return -1;
     }
 
@@ -959,9 +1042,11 @@ static int createBackingObject(const char *backingName, size_t size)
         fprintf(stderr,RED "shm_open frame %s\n" NORMAL,backingName);
         return 0;
     }
-    if (ftruncate(shm_fd, size) == -1)
+    int error = allocateSharedMemory(shm_fd, size);
+    if (error != 0)
     {
-        fprintf(stderr,RED "ftruncate frame %s\n" NORMAL,backingName);
+        fprintf(stderr,RED "Can't allocate %zu bytes for frame %s: %s%s\n" NORMAL,size,backingName,strerror(error),
+                (error == ENOSPC) ? " (/dev/shm is too small, in docker see --shm-size)" : "");
         close(shm_fd);
         shm_unlink(backingName);
         return 0;
@@ -1062,7 +1147,7 @@ static int registerStream(struct SharedMemoryContext* context,const char * strea
     if (frame->is_populated)
     {
         fprintf(stderr,"Replacing stream %s with a %ux%u:%u one\n",streamName,width,height,channels);
-        frame->is_populated = 0;
+        unpopulateSlot(frame);
         // Processes that mapped the old object keep it until they let go
         shm_unlink(frame->backingName);
     } else
@@ -1073,7 +1158,8 @@ static int registerStream(struct SharedMemoryContext* context,const char * strea
     // Readers only trust a slot that is populated and keeps its generation while
     // they copy it, so: unpopulated (above), new generation, fields, populated last.
     context->nextGeneration = generation + 1;
-    frame->generation  = generation;
+    __atomic_store_n(&frame->generation, generation, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_RELEASE); // visible before every field below
     snprintf(frame->name, sizeof(frame->name), "%s", streamName);
     memcpy(frame->backingName, backingName, sizeof(frame->backingName));
     frame->width       = width;
@@ -1098,7 +1184,7 @@ static int registerStream(struct SharedMemoryContext* context,const char * strea
     if (createBackingObject(backingName, frameSize * bufferCount))
     {
         if ((unsigned int) slot >= context->numberOfBuffers) { context->numberOfBuffers = (unsigned int) slot + 1; }
-        frame->is_populated = 1;
+        __atomic_store_n(&frame->is_populated, 1, __ATOMIC_RELEASE); // after every field above
         result = EXIT_SUCCESS;
     } else
     {
@@ -1170,7 +1256,8 @@ unsigned long getVideoFrameDataSize(struct VideoFrame * frame)
 {
   if (frame)
   {
-    return frame->frame_size;
+    const struct localStreamMapping *mapping = mappingInProgress(frame);
+    return (mapping != NULL) ? mapping->frameSize : frame->frame_size;
   }
   return 0;
 }
@@ -1179,7 +1266,8 @@ unsigned int getVideoFrameWidth(struct VideoFrame * frame)
 {
   if (frame)
   {
-    return frame->width;
+    const struct localStreamMapping *mapping = mappingInProgress(frame);
+    return (mapping != NULL) ? mapping->width : frame->width;
   }
   return 0;
 }
@@ -1188,7 +1276,8 @@ unsigned int getVideoFrameHeight(struct VideoFrame * frame)
 {
   if (frame)
   {
-    return frame->height;
+    const struct localStreamMapping *mapping = mappingInProgress(frame);
+    return (mapping != NULL) ? mapping->height : frame->height;
   }
   return 0;
 }
@@ -1197,7 +1286,8 @@ unsigned int getVideoFrameChannels(struct VideoFrame * frame)
 {
   if (frame)
   {
-    return frame->channels;
+    const struct localStreamMapping *mapping = mappingInProgress(frame);
+    return (mapping != NULL) ? mapping->channels : frame->channels;
   }
   return 0;
 }
@@ -1206,9 +1296,10 @@ uint64_t getVideoFrameTimestamp(struct VideoFrame * frame)
 {
   if (frame)
   {
-    // The slot this thread is reading, otherwise the latest one
+    // The frame this thread is reading, otherwise the latest one
     struct tlsReadEntry *readRecord = tlsReadFind(frame);
-    unsigned int index = (readRecord != NULL) ? readRecord->index : frame->latestIndex;
+    if (readRecord != NULL) { return readRecord->timestamp; }
+    unsigned int index = frame->latestIndex;
     if (index >= MAX_LOCAL_BUFFERS) { index = 0; }
     return frame->timestamps[index];
   }
@@ -1300,7 +1391,7 @@ int destroyVideoFrame(struct SharedMemoryContext* context, const char *streamNam
 
     // Other processes notice through is_populated/generation; the pixels stay
     // wherever they're still mapped until those processes let go of them.
-    frame->is_populated = 0;
+    unpopulateSlot(frame);
     if (shm_unlink(frame->backingName) == -1)
     {
         fprintf(stderr,"shm_unlink frame %s failed: %s\n",frame->backingName,strerror(errno));
@@ -1579,14 +1670,16 @@ int startReadingFromVideoBufferPointer(struct VideoFrame *vf)
     }
 
     unsigned int idx = 0;
+    uint64_t timestamp = 0;
     record->registered = 0;
     if (mapping->bufferCount <= 1)
     {
-        if ((vf->writerLock != 0) || (vf->timestamps[0] == 0))
+        timestamp = vf->timestamps[0];
+        if ((vf->writerLock != 0) || (timestamp == 0) || !slotHoldsGeneration(vf, mapping->generation))
         {
             endMappingUse(mapping);
             debug_message(RED "failed\n" NORMAL);
-            return 0; // Buffer is locked by a writer, or nothing was published yet
+            return 0; // Buffer is locked by a writer, nothing was published yet, or the stream was just re-created
         }
     } else
     {
@@ -1617,14 +1710,15 @@ int startReadingFromVideoBufferPointer(struct VideoFrame *vf)
             return 0;
         }
 
-        // idx beyond bufferCount: the stream was re-created with fewer slots right
-        // after we mapped it. Timestamp 0: nothing was published yet, the slot is
-        // still zero-filled (every published frame carries a non-zero timestamp).
-        if ((idx >= mapping->bufferCount) || (vf->timestamps[idx] == 0))
+        // Timestamp 0: nothing was published yet, the slot is still zero-filled (every
+        // published frame carries a non-zero timestamp). Another generation: the stream was
+        // re-created right after we mapped it, so idx and timestamp aren't about our mapping.
+        if (idx < mapping->bufferCount) { timestamp = vf->timestamps[idx]; }
+        if ((timestamp == 0) || !slotHoldsGeneration(vf, mapping->generation))
         {
             __sync_bool_compare_and_swap(&vf->readers[entry], registration, 0);
             endMappingUse(mapping);
-            debug_message(RED "failed (nothing published yet)\n" NORMAL);
+            debug_message(RED "failed (nothing published yet, or stream just re-created)\n" NORMAL);
             return 0;
         }
         record->registered   = 1;
@@ -1636,6 +1730,7 @@ int startReadingFromVideoBufferPointer(struct VideoFrame *vf)
     record->vf      = vf;
     record->mapping = mapping;
     record->index   = idx;
+    record->timestamp = timestamp;
     record->inUse   = 1;
     debug_message(GREEN "success\n" NORMAL);
     return 1;

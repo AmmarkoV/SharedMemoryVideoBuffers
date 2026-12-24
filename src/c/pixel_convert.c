@@ -56,6 +56,33 @@ unsigned int pixelOutputBytesPerLine(enum PixelOutputFormat fmt, unsigned int wi
     return 0;
 }
 
+size_t pixelStagingSize(enum PixelOutputFormat fmt, unsigned int width, unsigned int height,
+                        unsigned int bytesPerLine, size_t imageSize)
+{
+    size_t size = pixelOutputSize(fmt, width, height);
+    if (fmt != PIXOUT_YU12 && (size_t) bytesPerLine * height > size) { size = (size_t) bytesPerLine * height; }
+    return (imageSize > size) ? imageSize : size;
+}
+
+void setPixelOutputStride(unsigned char *image, enum PixelOutputFormat fmt, unsigned int width, unsigned int height,
+                          unsigned int bytesPerLine)
+{
+    const size_t from = pixelOutputBytesPerLine(fmt, width), to = bytesPerLine;
+    if (to == 0 || to == from || fmt == PIXOUT_YU12) { return; }
+    if (to < from)
+    {
+        for (size_t y = 1; y < height; y++) { memmove(image + y * to, image + y * from, to); }
+    } else
+    {
+        /* Growing: last line first, so no line is overwritten before it was moved */
+        for (size_t y = height; y-- > 0; )
+        {
+            memmove(image + y * to, image + y * from, from);
+            memset(image + y * to + from, 0, to - from);
+        }
+    }
+}
+
 int convertPixels(unsigned char *dst, enum PixelOutputFormat fmt,
                   const unsigned char *src, unsigned int width, unsigned int height,
                   unsigned int channels, int swapRB)

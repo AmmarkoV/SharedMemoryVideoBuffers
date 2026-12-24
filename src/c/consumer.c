@@ -89,7 +89,7 @@ int main(int argc, char *argv[])
       {
          // Resolves to the slot this read latched onto
          unsigned char * data = getLocalMappingPointer(localMap,item);
-         writePNM("data/consumer_stream0.pnm",frame->width,frame->height,frame->channels,data);
+         writeVideoFrameToImage("data/consumer_stream0.pnm",frame,data);
          stopReadingFromVideoBufferPointer(frame);
       }
       usleep(115000);

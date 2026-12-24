@@ -41,6 +41,9 @@
  *  - Processes that died mid-read, mid-write, while creating a stream or while owning a stream are detected
  *    by PID, so every process sharing a context must see the same PIDs (same PID namespace;
  *    with docker, run containers with --pid host).
+ *  - A stream can be re-created, even with another size, while it is being read or written. Between
+ *    start and stop use the getters (getVideoFrameWidth(), getVideoFrameDataSize(), ...): they keep
+ *    describing the pixels in use, while the fields of struct VideoFrame describe the new stream.
  *
  *  @section shmvb_environment Environment variables
  *  - SHMVB_BUFFER_COUNT : slots given to newly created streams, 1 to MAX_LOCAL_BUFFERS
@@ -135,7 +138,7 @@ struct VideoFrame
     volatile int is_populated;         ///< 1 while this slot holds a stream, 0 while it's free or being (re)created
     char name[MAX_SHM_NAME+1];         ///< Stream name, as passed to createVideoFrameMetaData() / createGenericMetaData()
     char backingName[MAX_SHM_NAME+1];  ///< shm object holding the pixels: "/<context>.<stream>.<generation>"
-    uint64_t generation;               ///< Changes whenever this slot gets a new backing object, so processes notice a re-created stream
+    volatile uint64_t generation;      ///< Changes whenever this slot gets a new backing object, so processes notice a re-created stream
     volatile int32_t ownerPid;         ///< Process that created the stream; only it may destroy or resize it (anyone may once it has exited)
     unsigned int width;                ///< Frame width in pixels (the data size, for generic data streams)
     unsigned int height;               ///< Frame height in pixels (1 for generic data streams)
@@ -272,7 +275,8 @@ struct SharedMemoryContext* connectToSharedMemoryContextDescriptor(const char *p
  * @param width Width of the video frame.
  * @param height Height of the video frame.
  * @param channels Number of channels in the video frame.
- * @return EXIT_SUCCESS (0) on success, EXIT_FAILURE on failure.
+ * @return EXIT_SUCCESS (0) on success, EXIT_FAILURE on failure (including when /dev/shm can't hold
+ * all the stream's slots, which are reserved here).
  */
 int createVideoFrameMetaData(struct SharedMemoryContext* context,const char * streamName,unsigned int width, unsigned int height, unsigned int channels);
 
@@ -398,7 +402,8 @@ struct VideoFrame* getVideoBufferPointer(struct SharedMemoryContext * smvc, cons
 unsigned char * getVideoFrameDataPointer(struct VideoFrame * frame);
 
 /**
- * @brief Gets the size of one frame.
+ * @brief Gets the size of one frame. During a read or write on this thread, it and the width, height
+ * and channels getters below describe the frame in use, even if the stream was re-created meanwhile.
  * @param frame Pointer to the video frame structure.
  * @return VideoFrame::frame_size in bytes, 0 if frame is NULL.
  */
@@ -406,19 +411,19 @@ unsigned long getVideoFrameDataSize(struct VideoFrame * frame);
 /**
  * @brief Gets the frame width.
  * @param frame Pointer to the video frame structure.
- * @return VideoFrame::width, 0 if frame is NULL.
+ * @return VideoFrame::width (see getVideoFrameDataSize()), 0 if frame is NULL.
  */
 unsigned int getVideoFrameWidth(struct VideoFrame * frame);
 /**
  * @brief Gets the frame height.
  * @param frame Pointer to the video frame structure.
- * @return VideoFrame::height, 0 if frame is NULL.
+ * @return VideoFrame::height (see getVideoFrameDataSize()), 0 if frame is NULL.
  */
 unsigned int getVideoFrameHeight(struct VideoFrame * frame);
 /**
  * @brief Gets the number of channels (bytes per pixel).
  * @param frame Pointer to the video frame structure.
- * @return VideoFrame::channels, 0 if frame is NULL.
+ * @return VideoFrame::channels (see getVideoFrameDataSize()), 0 if frame is NULL.
  */
 unsigned int getVideoFrameChannels(struct VideoFrame * frame);
 /**
@@ -441,7 +446,7 @@ void setVideoFrameTimestamp(struct VideoFrame * frame, uint64_t unix_timestamp);
 /**
  * @brief Changes the timestamp of the frame currently published as latest, without
  * writing new pixel data. Takes the writer lock, so call it outside start/stopWritingToVideoBufferPointer().
- * Readers that already latched onto that frame may see the new timestamp.
+ * Reads already in progress keep the timestamp the frame had when they started.
  * @param frame Pointer to the video frame structure.
  * @param unix_timestamp Stored as given (by convention Unix nanoseconds). Pass 0 to use the current time.
  * @return 1 on success, 0 if the writer lock could not be acquired or no frame was published yet.

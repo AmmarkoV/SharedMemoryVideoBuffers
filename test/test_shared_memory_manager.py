@@ -16,6 +16,8 @@
                       logical order and rejects arrays of the wrong dtype or size
    restarted_stream - a reader follows a stream that its publisher re-created at a
                       new size, even when it lands in a different slot
+   resized_during_read - a stream re-created larger while read_frame() is setting up its
+                      view doesn't make the view run past the memory it maps
    own_context      - a publisher creates its descriptor itself when none exists yet
    replaced_manager - a publisher replaced by another manager of the same stream in the
                       same process doesn't destroy the stream when it goes away
@@ -180,6 +182,30 @@ def main():
     restarted = reader.read_from_shared_memory()
     check(restarted is not None and restarted.shape == (HEIGHT, WIDTH * 2, CHANNELS) and np.all(restarted == 40),
           "restarted_stream: a reader follows the re-created stream to its new slot and size")
+
+    # resized_during_read - re-created right after the read started, before its size is looked up
+    resizedName = streamName + "_resized"
+    resizedWriter = SharedMemoryManager(libraryPath, descriptor=shmName, frameName=resizedName,
+                                        width=WIDTH, height=HEIGHT, channels=CHANNELS)
+    resizedWriter.copy_numpy_to_shared_memory(solidFrame(45))
+    resizedReader = SharedMemoryManager(libraryPath, descriptor=shmName, frameName=resizedName, connect=True)
+    realLibrary = resizedReader.libSharedMemoryVideoBuffers
+
+    class RecreatingLibrary:
+        def __getattr__(self, name):
+            return getattr(realLibrary, name)
+
+        def startReadingFromVideoBufferPointer(self, frame):
+            result = realLibrary.startReadingFromVideoBufferPointer(frame)
+            realLibrary.createVideoFrameMetaData(resizedWriter.smc, resizedName.encode("utf-8"), WIDTH * 50, HEIGHT * 50, CHANNELS)
+            return result
+
+    resizedReader.libSharedMemoryVideoBuffers = RecreatingLibrary()
+    with resizedReader.read_frame() as view:
+        check(view is not None and view.shape == (HEIGHT, WIDTH, CHANNELS), "resized_during_read: the view has the size of the frame it shows")
+        check(view is not None and view.shape == (HEIGHT, WIDTH, CHANNELS) and np.all(view == 45), "resized_during_read: and its pixels")
+    resizedReader.libSharedMemoryVideoBuffers = realLibrary
+    del resizedReader, resizedWriter
 
     # own_context - no descriptor exists yet, and no server process creates one
     ownName = shmName + ".own"

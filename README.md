@@ -13,6 +13,8 @@ Publisher(s)  ──write──►  Shared Memory Context  ──read──►  
 
 One or more publisher processes write raw pixel data into named shared memory buffers. Consumer or server processes read those buffers concurrently. Writers are coordinated via a spin-lock embedded in each `VideoFrame` struct; it records the writer's PID, so a lock left by a writer that crashed mid-write is taken over.
 
+Each stream reserves its memory in `/dev/shm` when it is created: width × height × channels × 4 slots (`SHMVB_BUFFER_COUNT`). If it doesn't fit, creating the stream fails. Docker containers get only 64 MB by default, about two 1080p RGB streams; raise it with `--shm-size`.
+
 Supported data types:
 - **Video frames** — width × height × channels raw pixel data
 - **Generic binary structs** — arbitrary fixed-size data via `createGenericMetaData()`

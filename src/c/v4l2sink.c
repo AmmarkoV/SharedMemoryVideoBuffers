@@ -227,13 +227,19 @@ static int ensureDevice(const char *path, const char *label, int allowCreate)
     }
     if (!created) { return 0; }
 
-    // udev creates the node asynchronously
+    // udev creates the node asynchronously, first as root:root 0600, and only then applies
+    // the video group / seat ACL: wait until we can actually open it, not just until it exists
     for (int i = 0; i < 50; i++)
     {
-        if (access(path, F_OK) == 0) { return 1; }
+        if (access(path, R_OK | W_OK) == 0) { return 1; }
         usleep(100000);
     }
-    fprintf(stderr, "%s was created but its node didn't appear\n", path);
+    if (access(path, F_OK) == 0)
+    {
+        fprintf(stderr, "%s was created but isn't writable by you: add yourself to the video group "
+                        "(sudo usermod -aG video $USER, then log in again)\n", path);
+    }
+    else { fprintf(stderr, "%s was created but its node didn't appear\n", path); }
     return 0;
 }
 
@@ -262,6 +268,8 @@ struct Sink
     unsigned int width, height;
     enum PixelOutputFormat fmt;
     size_t imageSize;              ///< sizeimage the device expects per write()
+    unsigned int bytesPerLine;     ///< Line length the device expects, 0 = as converted
+    size_t stagingSize;            ///< Bytes needed to convert a frame, at least imageSize
 };
 
 static int openSink(struct Sink *sink)
@@ -344,6 +352,13 @@ static int setFormat(struct Sink *sink, unsigned int width, unsigned int height,
     sink->height    = height;
     sink->fmt       = fmt;
     sink->imageSize = vf.fmt.pix.sizeimage ? vf.fmt.pix.sizeimage : pixelOutputSize(fmt, width, height);
+    sink->bytesPerLine = vf.fmt.pix.bytesperline;
+    sink->stagingSize  = pixelStagingSize(fmt, width, height, sink->bytesPerLine, sink->imageSize);
+    if (fmt == PIXOUT_YU12 && sink->bytesPerLine != 0 && sink->bytesPerLine != pixelOutputBytesPerLine(fmt, width))
+    {
+        fprintf(stderr, "Warning: %s wants %u bytes per yu12 line instead of %u, the image will look skewed\n",
+                sink->path, sink->bytesPerLine, pixelOutputBytesPerLine(fmt, width));
+    }
     sink->configured = 1;
     return 1;
 }
@@ -536,14 +551,14 @@ int main(int argc, char *argv[])
                 haveFrame = 0;
                 if (!configureSink(&sink, w, h, fmt, fps)) { continue; }
                 lastRetryNs = 0;
-                if (stagingSize < sink.imageSize)
+                if (stagingSize < sink.stagingSize)
                 {
-                    unsigned char *grown = realloc(staging, sink.imageSize);
+                    unsigned char *grown = realloc(staging, sink.stagingSize);
                     if (grown == NULL) { fprintf(stderr, "Out of memory\n"); break; }
                     staging     = grown;
-                    stagingSize = sink.imageSize;
+                    stagingSize = sink.stagingSize;
                 }
-                memset(staging, 0, sink.imageSize);
+                memset(staging, 0, stagingSize);
             }
 
             if (startReadingFromVideoBufferPointer(frame))
@@ -562,6 +577,7 @@ int main(int argc, char *argv[])
 
                 if (converted)
                 {
+                    setPixelOutputStride(staging, fmt, w, h, sink.bytesPerLine);
                     haveFrame = 1;
                     if (writeFrame(&sink, staging, sink.imageSize))
                     {

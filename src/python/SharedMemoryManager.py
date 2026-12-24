@@ -369,10 +369,14 @@ class SharedMemoryManager:
 
         self._thread_state.in_read_frame = True
         try:
+            # During a read these describe the frame being read, even if the stream was
+            # re-created at another size meanwhile. Kept in locals too: other threads
+            # reading through this manager update the attributes.
+            width    = self.libSharedMemoryVideoBuffers.getVideoFrameWidth(frame)
+            height   = self.libSharedMemoryVideoBuffers.getVideoFrameHeight(frame)
+            channels = self.libSharedMemoryVideoBuffers.getVideoFrameChannels(frame)
             self.frame_size     = self.libSharedMemoryVideoBuffers.getVideoFrameDataSize(frame)
-            self.width          = self.libSharedMemoryVideoBuffers.getVideoFrameWidth(frame)
-            self.height         = self.libSharedMemoryVideoBuffers.getVideoFrameHeight(frame)
-            self.channels       = self.libSharedMemoryVideoBuffers.getVideoFrameChannels(frame)
+            self.width, self.height, self.channels = width, height, channels
             self.unix_timestamp = self.libSharedMemoryVideoBuffers.getVideoFrameTimestamp(frame)
 
             if (self.connect):
@@ -387,7 +391,7 @@ class SharedMemoryManager:
                # POINTER(c_ubyte), matching the actual (unsigned) pixel data, so
                # this is already uint8. Read-only: writing through it would change
                # the published frame under every other reader.
-               view = np.ctypeslib.as_array(pixels, shape=(self.height, self.width, self.channels))
+               view = np.ctypeslib.as_array(pixels, shape=(height, width, channels))
                view.flags.writeable = False
 
                if _VERBOSE: print("Reading %ux%u:%u (size %lu) frame at "% (self.width, self.height, self.channels, self.frame_size), pixels)

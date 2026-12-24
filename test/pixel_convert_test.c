@@ -59,6 +59,22 @@ int main(void)
     convertPixels(out, PIXOUT_GREY, wb, 2, 1, 3, 0);
     CHECK(out[0] == 255 && out[1] == 0, "rgb->grey %u %u", out[0], out[1]);
 
+    /* The buffer fits both the converter's rounded up lines and the device's image, whichever is larger */
+    CHECK(pixelStagingSize(PIXOUT_YUYV, 3, 2, 6, 12) == 16, "staging: device rounds an odd width down");
+    CHECK(pixelStagingSize(PIXOUT_YU12, 3, 3, 3, 13) == 17, "staging: odd yu12");
+    CHECK(pixelStagingSize(PIXOUT_GREY, 3, 2, 8, 0) == 16, "staging: device pads its lines");
+    CHECK(pixelStagingSize(PIXOUT_GREY, 3, 2, 0, 4096) == 4096, "staging: device wants a larger image");
+
+    /* Lines moved to a shorter, a longer and an unspecified device line length */
+    unsigned char lines[12] = { 1,2,3, 4,5,6, 7,8,9, 99,99,99 };
+    setPixelOutputStride(lines, PIXOUT_GREY, 3, 3, 4);
+    CHECK(memcmp(lines, (unsigned char[12]) { 1,2,3,0, 4,5,6,0, 7,8,9,0 }, 12) == 0, "stride: padded");
+    unsigned char lines2[9] = { 1,2,3, 4,5,6, 7,8,9 };
+    setPixelOutputStride(lines2, PIXOUT_GREY, 3, 3, 0);
+    CHECK(lines2[8] == 9 && lines2[3] == 4, "stride: 0 leaves the image alone");
+    setPixelOutputStride(lines2, PIXOUT_GREY, 3, 3, 2);
+    CHECK(memcmp(lines2, (unsigned char[6]) { 1,2, 4,5, 7,8 }, 6) == 0, "stride: cut");
+
     CHECK(!convertPixels(NULL, PIXOUT_GREY, g, 1, 1, 1, 0), "NULL dst accepted");
 
     if (failures) { fprintf(stderr, "%d failure(s)\n", failures); return 1; }

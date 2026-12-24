@@ -15,9 +15,12 @@ STREAM="ffmpeg"
 command -v ffmpeg >/dev/null || { echo "ffmpeg is not installed (apt install ffmpeg)"; exit 1; }
 make ffmpegsource v4l2sink >/dev/null
 
+# Create the device first (asks for sudo if missing), before anything else runs in this terminal
+./v4l2sink --create-device -d "/dev/video${NR}" -l "SHMVB Video" || exit 1
+
 ./ffmpegsource -i "$INPUT" -s "$STREAM" "$@" &
 SOURCE_PID=$!
 trap 'kill $SOURCE_PID 2>/dev/null; wait $SOURCE_PID 2>/dev/null' EXIT INT TERM
 
-# v4l2sink waits for the stream, and creates the device (via sudo) if it is missing
+# v4l2sink waits for the stream
 ./v4l2sink -s "$STREAM" -d "/dev/video${NR}" -l "SHMVB Video"

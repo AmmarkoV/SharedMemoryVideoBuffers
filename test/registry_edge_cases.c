@@ -28,6 +28,12 @@
  *                              writer lock of a writer that is still mid-write
  *  14. stale_write           - a write in progress while its stream is destroyed and
  *                              re-created neither publishes to nor unlocks the new stream
+ *  15. resized_during_read   - a read in progress keeps its own size and timestamp when the
+ *                              stream is re-created larger, instead of running past its mapping
+ *  16. oversized_stream      - a stream /dev/shm can't hold is refused when it is created,
+ *                              instead of killing its writer with SIGBUS later
+ *  17. recreate_stress       - a reader of a stream that keeps being re-created at another size
+ *                              never gets the size, timestamp or pixels of another incarnation
  *
  *  Every case runs in its own forked process, so a crash counts as that case failing.
  *
@@ -41,7 +47,9 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/statvfs.h>
 #include <sys/wait.h>
+#include <time.h>
 
 #include "sharedMemoryVideoBuffers.h"
 
@@ -67,16 +75,18 @@ static struct SharedMemoryContext * freshContext(const char *name)
 // Fills the whole frame with `value` (also used as its timestamp).
 static int writeValue(struct VideoFrame *frame, unsigned char value)
 {
+    if (!startWritingToVideoBufferPointer(frame)) { return 0; }
+    // Asked inside the write: if this thread is also still reading an older incarnation of
+    // the stream, the size outside the write is that of the frame being read
     size_t size = getVideoFrameDataSize(frame);
     unsigned char *buf = malloc(size);
-    if (buf == NULL) { return 0; }
-    memset(buf, value, size);
     int ok = 0;
-    if (startWritingToVideoBufferPointer(frame))
+    if (buf != NULL)
     {
+        memset(buf, value, size);
         ok = copy_to_shared_memory(frame, buf, size, value);
-        stopWritingToVideoBufferPointer(frame);
     }
+    stopWritingToVideoBufferPointer(frame);
     free(buf);
     return ok;
 }
@@ -491,6 +501,92 @@ static void stale_write(const char *ctxName)
     destroyVideoFrame(ctx, "reg14");
 }
 
+static void resized_during_read(const char *ctxName)
+{
+    struct SharedMemoryContext *ctx = freshContext(ctxName);
+    if (!ctx || createVideoFrameMetaData(ctx, "reg15", W, H, C) != 0) { check(0, "resized_during_read: setup"); return; }
+    struct VideoFrame *frame = getVideoBufferPointer(ctx, "reg15");
+    writeValue(frame, 1);
+
+    if (!startReadingFromVideoBufferPointer(frame)) { check(0, "resized_during_read: setup"); return; }
+    int recreated = (createVideoFrameMetaData(ctx, "reg15", W*100, H*100, 1) == 0); // same slot, we own it
+    check(recreated && getVideoFrameWidth(frame) == W && getVideoFrameHeight(frame) == H && getVideoFrameChannels(frame) == C &&
+          getVideoFrameDataSize(frame) == W*H*C, "resized_during_read: a read keeps describing the frame it reads");
+    check(getVideoFrameTimestamp(frame) == 1, "resized_during_read: so does its timestamp");
+    char image[96];
+    snprintf(image, sizeof(image), "/dev/shm/%s.pnm", ctxName);
+    check(writeVideoFrameToImage(image, frame, getVideoFrameDataPointer(frame)) == 1,
+          "resized_during_read: writeVideoFrameToImage() stays inside the mapping"); // crashed before
+    unlink(image);
+    stopReadingFromVideoBufferPointer(frame);
+    check(getVideoFrameWidth(frame) == W*100 && getVideoFrameChannels(frame) == 1, "resized_during_read: afterwards the new size shows");
+    destroyVideoFrame(ctx, "reg15");
+}
+
+static void oversized_stream(const char *ctxName)
+{
+    struct SharedMemoryContext *ctx = freshContext(ctxName);
+    struct statvfs shm;
+    if (!ctx || statvfs("/dev/shm", &shm) != 0) { check(0, "oversized_stream: setup"); return; }
+    // Bigger than all of /dev/shm, so it is refused at once, without using up any memory first
+    size_t megabytes = (size_t) shm.f_blocks * shm.f_frsize / (1024*1024) + 1;
+    if (shm.f_blocks == 0) { fprintf(stderr, "  oversized_stream: skipped, /dev/shm has no size limit\n"); return; }
+    check(createVideoFrameMetaData(ctx, "reg16", 1024*1024, (unsigned int) megabytes, 1) != 0, "oversized_stream: is refused");
+    check(getVideoBufferPointer(ctx, "reg16") == NULL && ctx->numberOfBuffers == 0, "oversized_stream: leaves no stream behind");
+    check(createVideoFrameMetaData(ctx, "reg16", W, H, C) == 0 && writeValue(getVideoBufferPointer(ctx, "reg16"), 3),
+          "oversized_stream: a smaller one can be created afterwards");
+    destroyVideoFrame(ctx, "reg16");
+}
+
+static void recreate_stress(const char *ctxName)
+{
+    struct SharedMemoryContext *ctx = freshContext(ctxName);
+    if (!ctx) { check(0, "recreate_stress: setup"); return; }
+    // Incarnations alternate between two sizes; pixels and timestamp are 1 in small frames, 2 in large ones
+    const unsigned int large = 64;
+    pid_t publisher = fork();
+    if (publisher == 0)
+    {
+        if (freopen("/dev/null", "w", stderr) == NULL) { _exit(1); } // a message per re-creation
+        struct SharedMemoryContext *writerCtx = connectToSharedMemoryContextDescriptor(ctxName);
+        for (unsigned int i=0; ; i++)
+        {
+            if (createVideoFrameMetaData(writerCtx, "reg17", (i % 2) ? W*large : W, H, C) != 0) { _exit(1); }
+            struct VideoFrame *frame = getVideoBufferPointer(writerCtx, "reg17");
+            for (int n=0; n<3; n++) { writeValue(frame, (i % 2) ? 2 : 1); }
+        }
+    }
+
+    unsigned long reads[2] = {0,0}, wrong = 0;
+    struct timespec start, now;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    do
+    {
+        struct VideoFrame *frame = getVideoBufferPointer(ctx, "reg17");
+        if ((frame != NULL) && startReadingFromVideoBufferPointer(frame))
+        {
+            int isLarge = (getVideoFrameWidth(frame) == W*large);
+            unsigned char expected = isLarge ? 2 : 1;
+            size_t size = getVideoFrameDataSize(frame);
+            const unsigned char *data = getVideoFrameDataPointer(frame);
+            int ok = (size == (size_t) getVideoFrameWidth(frame)*H*C) && (getVideoFrameTimestamp(frame) == expected);
+            for (size_t i=0; ok && (i<size); i+=61) { ok = (data[i] == expected); }
+            ok = ok && (data[size-1] == expected);
+            stopReadingFromVideoBufferPointer(frame);
+            reads[isLarge]++;
+            if (!ok) { wrong++; }
+        }
+        clock_gettime(CLOCK_MONOTONIC, &now);
+    } while ((now.tv_sec - start.tv_sec) + (now.tv_nsec - start.tv_nsec) / 1e9 < 2.0);
+
+    int publisherRunning = (waitpid(publisher, NULL, WNOHANG) == 0);
+    if (publisherRunning) { kill(publisher, SIGKILL); waitpid(publisher, NULL, 0); }
+    fprintf(stderr, "  recreate_stress: %lu small and %lu large reads, %lu wrong\n", reads[0], reads[1], wrong);
+    check(publisherRunning && reads[0] > 0 && reads[1] > 0, "recreate_stress: both sizes are read");
+    check(wrong == 0, "recreate_stress: every read is consistent");
+    destroyVideoFrame(ctx, "reg17");
+}
+
 // ---------------------------------------------------------------------------
 
 static void runCase(void (*body)(const char *), const char *label, int number)
@@ -533,6 +629,9 @@ int main()
     runCase(dead_writer,          "dead_writer",          12);
     runCase(join_keeps_live_lock, "join_keeps_live_lock", 13);
     runCase(stale_write,          "stale_write",          14);
+    runCase(resized_during_read,  "resized_during_read",  15);
+    runCase(oversized_stream,     "oversized_stream",     16);
+    runCase(recreate_stress,      "recreate_stress",      17);
     fprintf(stderr, "registry_edge_cases: %d failure(s)\n", failures);
     return failures > 0 ? 2 : 0;
 }
